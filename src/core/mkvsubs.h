@@ -40,6 +40,8 @@ int  mkv_lines_at(MkvSession *s, int n, double t, MkvLine *out, int max, char *t
 int  mkv_lines_in(MkvSession *s, int n, double lo, double hi, MkvLine *out, int max, char *textBuf, int textCap); /* the lines between lo and hi: count of all, the first max copied */
 int  mkv_key_near(MkvSession *s, double t, double tol, double *out); /* the video keyframe nearest t within tol (from the Cues): 1 and *out, else 0 */
 int  mkv_key_before(MkvSession *s, double t, double tol, double *out); /* the keyframe at or before t within tol: 1 and *out, else 0 */
+int  mkv_resume_ranges(MkvSession *s, double t, long long *index, long long *indexLen, long long *cluster, long long *fileSize);
+long long mkv_cached_video_cluster(const unsigned char *head, long headLen, const unsigned char *cues, long cuesLen, double seconds);
 extern volatile int mkvWantPics; /* picture tracks may be drawn here whatever plays (Samsung, Mac, phones): a file with them alone is read */
 extern volatile int mkvWantCues; /* the keyframe index read even without text tracks (seek previews on) */
 int  mkv_key_count(MkvSession *s);

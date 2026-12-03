@@ -72,6 +72,8 @@ android {
 }
 
 dependencies {
-    /* the video engine: libVLC from VLC for Android (LGPL 2.1+), unmodified */
-    implementation 'org.videolan.android:libvlc-all:3.7.7'
+    def stockVlc = 'org.videolan.android:libvlc-all:3.7.7'
+    def traceVlcAar = providers.gradleProperty('originTraceVlcAar').orNull
+    releaseImplementation stockVlc
+    debugImplementation(traceVlcAar ? files(traceVlcAar) : stockVlc)
 }

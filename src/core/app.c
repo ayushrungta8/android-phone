@@ -1011,7 +1011,7 @@ void app_open_item(const Item *it) {
   if (live_type(it->type)) { /* a channel: straight to a stream that sends a picture (All channels: its page) */
     if (!strcmp(it->id, LIVE_ALL_ID)) { hub_open(0, NULL); return; } /* the live hub */
     const Item *row = NULL; int n = (SCR == SCR_HOME || SCR == SCR_DISC) ? board_row_items(it->id, &row) : 0; live_start(it, row, n, 0); return; }
-  if (it->cw) { Stream st; if (sb_resume_stream(it->id, it->videoId, &st)) { app_play(&st, it->type, it->id, it->videoId, 0); return; }
+  if (it->cw) { Stream st; if (sb_resume_stream(it->id, it->videoId, &st)) { player_play_remembered(&st, it->type, it->id, it->videoId); return; }
     /* nothing kept on this TV (watched on a phone, the web, another TV, or the kept one no longer good): with best stream
        on, the best stream straight in, as the title page's Play, at the account's place (a new episode from its start);
        a series only with its episode known, else the title page as before */

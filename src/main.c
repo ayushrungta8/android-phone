@@ -504,6 +504,21 @@ int main(int argc, char **argv) {
       for (const char *q = sl; q && *q;) { int fr = atoi(q); const char *c = strchr(q, ':'), *e = strchr(q, ','); if (!c) break; if (fr == (int)frame) { char pth[512]; size_t n = e ? (size_t)(e - c - 1) : strlen(c + 1); if (n >= sizeof pth) n = sizeof pth - 1; memcpy(pth, c + 1, n); pth[n] = 0; screenshot(pth, dw, dh); } q = e ? e + 1 : NULL; } }
     if (frame >= 90 && app_dev_play[0]) { Stream st; memset(&st, 0, sizeof st); snprintf(st.url, sizeof st.url, "%s", app_dev_play); snprintf(st.name, sizeof st.name, "Dev\n1080p"); snprintf(st.title, sizeof st.title, "%s", app_dev_title[0] ? app_dev_title : "Development stream"); snprintf(st.addon, sizeof st.addon, "Torrentio"); app_dev_play[0] = 0; app_play(&st, "movie", "tt0000009", "", 0); } /* development builds: launch params devPlay (on screen, through the TV's launcher) */
     if (frame == 90 && getenv("SB_PLAY_FROM")) play_from_addon(); /* development: the first stream an addon gives, as its row would play it */
+#ifdef __ANDROID__
+    if (getenv("SB_PLAY_REMEMBERED") && frame == (getenv("SB_PLAY_AT") ? atoi(getenv("SB_PLAY_AT")) : 90)) {
+      const char *id = getenv("SB_PLAY_ID"), *vid = getenv("SB_PLAY_VID");
+      const char *type = getenv("SB_PLAY_TYPE");
+      Stream stream;
+      if (id && vid && !strcmp(getenv("SB_PLAY_REMEMBERED"), "best")) {
+        fprintf(stderr, "[startup-test] opening Play Best\n");
+        player_choose_best(type ? type : "movie", id, vid);
+      } else if (id && vid && sb_resume_stream(id, vid, &stream)) {
+        fprintf(stderr, "[startup-test] opening remembered stream\n");
+        if (!strcmp(getenv("SB_PLAY_REMEMBERED"), "auto")) player_play_remembered(&stream, type ? type : "movie", id, vid);
+        else app_play(&stream, type ? type : "movie", id, vid, !strcmp(getenv("SB_PLAY_REMEMBERED"), "start"));
+      }
+    }
+#endif
     if (frame == (getenv("SB_PLAY_AT") ? atoi(getenv("SB_PLAY_AT")) : 90) && getenv("SB_PLAY")) { Stream st; memset(&st, 0, sizeof st); snprintf(st.url, sizeof st.url, "%s", getenv("SB_PLAY")); snprintf(st.name, sizeof st.name, "Dev\n1080p"); snprintf(st.title, sizeof st.title, "%s", getenv("SB_PLAY_TITLE") ? getenv("SB_PLAY_TITLE") : "Development stream HDR10 DDP 5.1"); snprintf(st.addon, sizeof st.addon, "Torrentio"); if (getenv("SB_PLAY_HDRS")) { snprintf(st.hdrs, sizeof st.hdrs, "%s", getenv("SB_PLAY_HDRS")); for (char *c = st.hdrs; *c; c++) if (*c == '|') *c = '\n'; } /* SB_PLAY_HDRS="Name: v|Name2: v": the stream's own headers */ app_play(&st, getenv("SB_PLAY_TYPE") ? getenv("SB_PLAY_TYPE") : "movie", getenv("SB_PLAY_ID") ? getenv("SB_PLAY_ID") : "tt27369017", getenv("SB_PLAY_VID") ? getenv("SB_PLAY_VID") : "", 0); } /* development: play a stream straight away */
     Uint32 tCpu0 = SDL_GetTicks();
     text_frame_begin();

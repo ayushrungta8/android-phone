@@ -122,8 +122,9 @@ void title_play(int a, int b) { (void)a; (void)b; if (hold_ended()) return;
   if (best_on()) player_choose_best(D.it.type, D.it.id, D.eps[k].id); else ph_streams_show(&D.it, D.eps[k].id, nm);
 }
 static void resume_act(int a, int b) { (void)a; (void)b; if (hold_ended()) return; Item it = D.it; CwInfo ci; memset(&ci, 0, sizeof ci);
+  extern void player_play_remembered(const Stream *stream, const char *type, const char *id, const char *vid);
   if (is_series()) { int k = place_k(); if (k < 0 || !resumes(D.eps[k].id)) { title_play(0, 0); return; } snprintf(ci.vid, sizeof ci.vid, "%s", D.eps[k].id); } else { if (!resumes(it.id)) { title_play(0, 0); return; } snprintf(ci.vid, sizeof ci.vid, "%s", it.id); }
-  Stream st; if (sb_resume_stream(it.id, ci.vid, &st)) { app_play(&st, it.type, it.id, ci.vid, 0); return; } /* the stream it was playing, from where it stopped */
+  Stream st; if (sb_resume_stream(it.id, ci.vid, &st)) { player_play_remembered(&st, it.type, it.id, ci.vid); return; }
   extern int best_on(void); extern void player_choose_best(const char *type, const char *id, const char *vid);
   if (best_on()) { player_choose_best(it.type, it.id, ci.vid); return; } /* (the player picks up where it stopped) */
   char nm[300] = ""; for (int k = 0; k < D.ne; k++) if (!strcmp(D.eps[k].id, ci.vid)) snprintf(nm, sizeof nm, "S%d E%d  %s", D.eps[k].sn, D.eps[k].ep, D.eps[k].name);

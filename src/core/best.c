@@ -127,6 +127,12 @@ static double size_mb(const char *t) {
   }
   return 0;
 }
+double best_stream_bytes(const Stream *s) {
+  if (s->size > 0) return s->size;
+  char info[2048];
+  best_stream_info(s, info, sizeof info);
+  return size_mb(info) * 1048576.0;
+}
 static int ci_eq(const char *p, const char *w) { for (; *w; p++, w++) { char c = *p >= 'A' && *p <= 'Z' ? *p + 32 : *p; if (c != *w) return 0; } return 1; }
 static int num_at(const char *p) { long v = 0; while (is_dig((unsigned char)*p) && v < 100000000) v = v * 10 + (*p++ - '0'); return (int)v; }
 /* the seeds a torrent stream announces ("👤 484", "Seeders: 12", "12 seeds"), -1 when it does not say */
@@ -364,8 +370,19 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
     if (next < 0) { done = 1; break; } cur = next;
     for (int i = 0; i < m; i++) if (tk[i] == cur && rs[i].need * (rs[i].s->p2p ? 1.6 : 1.15) <= rs[i].cap && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && rs[i].sc > best->sc))) best = &rs[i];
   }
-  if (!best && m) { int top = tk[0]; for (int i = 1; i < m; i++) if (tk[i] < top) top = tk[i];
+  if (!best && m) {
+#ifdef SB_PHONE
+    if (!rateDl && mbps > 0) {
+      for (int i = 0; i < m; i++) {
+        if (!best || rs[i].need < best->need ||
+            (rs[i].need == best->need && (rs[i].mute < best->mute ||
+                 (rs[i].mute == best->mute && rs[i].sc > best->sc)))) best = &rs[i];
+      }
+    } else
+#endif
+    { int top = tk[0]; for (int i = 1; i < m; i++) if (tk[i] < top) top = tk[i];
     for (int i = 0; i < m; i++) if (tk[i] == top && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && (rs[i].need < best->need || (rs[i].need == best->need && rs[i].sc > best->sc))))) best = &rs[i]; }
+  }
   const Stream *s = best ? best->s : NULL; if (best && out) *out = *best;
   free(rs); free(tk); return s;
 }
@@ -390,7 +407,7 @@ int best_dur(const cJSON *meta, const char *type) {
 
 /* ---- worker results, handed to the main thread ------------------------------------------------------ */
 static pthread_mutex_t mailMu = PTHREAD_MUTEX_INITIALIZER;
-static struct { int capsReady, capsSure, dtsCfg, speedReady, speedOk; TvCaps caps; double mbps; } mail;
+static struct { int capsReady, capsSure, dtsCfg, speedReady, speedOk; TvCaps caps; double mbps, steadyMbps; } mail;
 
 /* ---- what the TV can show and decode ---------------------------------------------------------------- */
 static TvCaps caps; static int capsKnown = -1, capsAsking;
@@ -568,6 +585,15 @@ static void caps_landed(const TvCaps *c, int sure, int dtsCfg) {
 #endif
 static struct { volatile int stop; Uint32 t0; long long bytes; pthread_mutex_t mu; long long bk[100]; volatile int piece, refused; Uint32 end; } SP = { 0, 0, 0, PTHREAD_MUTEX_INITIALIZER, { 0 }, SPEED_PIECE, 0, END_MS }; /* bk: bytes in each 100 ms (the best second of them is the line's speed) */
 static int speedBusy; static double speedAt; static void (*speedCb)(int, double, void *); static void *speedUd; static volatile int speedDropped;
+#ifdef __ANDROID__
+extern int pplat_on_wifi(void);
+static int speedOnWifi;
+double best_recent_android_mbps(void) {
+  double age = (double)time(NULL) * 1000 - atof(store_get("netAt", "0"));
+  if (age < 0 || age >= 60000 || atoi(store_get("netMeasuredWifi", "-1")) != pplat_on_wifi()) return 0;
+  return atof(store_get("netSteadyMbps", "0"));
+}
+#endif
 typedef struct { long long got, bk[100]; } SpeedRun; /* one piece's bytes (and in which 100 ms), taken back if it did not answer 2xx */
 static int speed_sink(const unsigned char *p, size_t n, void *ud) {
   (void)p; SpeedRun *r = ud; Uint32 el = SDL_GetTicks() - SP.t0;
@@ -593,11 +619,12 @@ static void *speed_boss(void *arg) {
   Uint32 now = SDL_GetTicks(); SP.stop = 1;
   for (int i = 0; i < nw; i++) pthread_join(w[i], NULL);
   double secs = fmax(0.5, ((double)((now - SP.t0) < SP.end ? (now - SP.t0) : SP.end) - WARM_MS) / 1000), mbps = floor(SP.bytes * 8 / secs / 1e5 + 0.5) / 10;
+  double steadyMbps = mbps;
   { int nb = (int)((now - SP.t0 < SP.end ? now - SP.t0 : SP.end) / 100); long long best = 0; for (int i = 0; i + 10 <= nb && i + 10 <= 100; i++) { long long w = 0; for (int j = i; j < i + 10; j++) w += SP.bk[j]; if (w > best) best = w; } /* the best whole second: what the line can carry (the connections opening cost nothing) */
     double peak = floor(best * 8 / 1e5 + 0.5) / 10; if (peak > mbps) { fprintf(stderr, "[best] speed: %.1f Mbps on average, %.1f at its best second\n", mbps, peak); mbps = peak; } }
   fprintf(stderr, "[best] speed: %.1f Mbps (%lld bytes in %.1f s, pieces of %.1f MB)%s%s\n", mbps, SP.bytes, secs, SP.piece / 1e6, speedDropped ? ", cancelled" : "", SP.refused ? ", the test server refused some" : "");
   if (SP.refused) fprintf(stderr, "[best] speed: the test server answered %d\n", SP.refused);
-  pthread_mutex_lock(&mailMu); mail.speedOk = SP.bytes > 0 && mbps > 0; mail.mbps = mbps; mail.speedReady = 1; pthread_mutex_unlock(&mailMu);
+  pthread_mutex_lock(&mailMu); mail.speedOk = SP.bytes > 0 && mbps > 0; mail.mbps = mbps; mail.steadyMbps = steadyMbps; mail.speedReady = 1; pthread_mutex_unlock(&mailMu);
   return NULL;
 }
 double best_speed_live(void) { /* the speed so far, once the first second has passed */
@@ -609,13 +636,21 @@ double best_speed_since(void) { return speedBusy ? app_now() - speedAt : -1; }
 void best_speed_run(void (*cb)(int, double, void *), void *ud) {
   if (speedBusy) return;
   speedBusy = 1; speedAt = app_now(); speedCb = cb; speedUd = ud; speedDropped = 0;
+#ifdef __ANDROID__
+  speedOnWifi = pplat_on_wifi();
+#endif
   SP.stop = 0; SP.bytes = 0; memset(SP.bk, 0, sizeof SP.bk); SP.piece = SPEED_PIECE; SP.refused = 0; SP.end = getenv("SB_SPEEDMS") ? (Uint32)atoi(getenv("SB_SPEEDMS")) : END_MS; if (SP.end < 1000 || SP.end > 9900) SP.end = END_MS; SP.t0 = SDL_GetTicks(); /* (SB_SPEEDMS: development, a longer window as a reference) */
   pthread_t t; if (pthread_create(&t, NULL, speed_boss, NULL)) { speedBusy = 0; if (cb) cb(0, 0, ud); return; } pthread_detach(t);
 }
 void best_speed_cancel(void) { if (!speedBusy) return; speedDropped = 1; SP.stop = 1; }
-static void speed_landed(int ok, double mbps) {
+static void speed_landed(int ok, double mbps, double steadyMbps) {
   speedBusy = 0; if (speedDropped) return;
+#ifdef __ANDROID__
+  if (speedOnWifi != pplat_on_wifi()) ok = 0;
+  if (ok) store_set("netMeasuredWifi", speedOnWifi ? "1" : "0");
+#endif
   if (ok) { char b[32]; snprintf(b, sizeof b, "%.1f", mbps); size_t n = strlen(b); if (n > 2 && !strcmp(b + n - 2, ".0")) b[n - 2] = 0; store_set("netMbps", b);
+    snprintf(b, sizeof b, "%.1f", steadyMbps); store_set("netSteadyMbps", b);
     snprintf(b, sizeof b, "%.0f", (double)time(NULL) * 1000); store_set("netAt", b); }
   if (speedCb) speedCb(ok, mbps, speedUd);
 }
@@ -649,7 +684,7 @@ static int pack_like(const Stream *s, int se, int ep) {
   return 0; }
 static int limRes, limHdr = -1, nextRes, nextHdr = -1; /* a download's own limits, for the next choice */
 void best_limits_next(int maxRes, int hdr) { nextRes = maxRes; nextHdr = hdr; }
-static struct { double ceil; unsigned tok; int on, done, fin, wait, said3, t12, t30, dur, speedWait; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
+static struct { double ceil, earlyAt; unsigned tok; int on, done, fin, wait, said3, earlyTick, t12, t30, dur, speedWait; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
 int best_choosing(void) { return F.on; }
 static void flow_end(void) { F.on = 0; free(F.all); F.all = NULL; F.n = F.cap = 0; }
 static void say(void) {
@@ -673,7 +708,14 @@ static void decide(int force) {
   if (!F.on || F.fin) return;
   double el = app_now() - F.t0;
   if (F.speedWait && el < 3.6) return; /* the line's measure first (it takes 3 s) */
-  if (!F.done && !force && el < 10) return;
+  int early = !F.done && !force && el < 10;
+  if (early) {
+#ifdef SB_PHONE
+    if (el < F.earlyAt || !F.n || fDl || getenv("SB_BEST_FULL_WAIT")) return;
+#else
+    return;
+#endif
+  }
 #ifdef SB_PHONE
   if (!F.done && !force && el < 30 && F.wait > 0) { int direct = 0; for (int i = 0; i < F.n && !direct; i++) if (!F.all[i].p2p && F.all[i].url[0] && !was_skipped(&F.all[i])) direct = 1; /* torrents only so far, an addon still answering: a debrid one is often the slow one, and a direct link always beats a torrent; it is waited for (up to 30 s, when the choice is made anyway; all heard: at once) */
     if (!direct) { static double said; if (app_now() - said > 5) { said = app_now(); fprintf(stderr, "[best] %.0f s: no direct link yet, %d addon(s) still answering: waiting for them\n", el, F.wait); } return; } }
@@ -681,10 +723,18 @@ static void decide(int force) {
   const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
   { int se = 0, ep = 0; const char *c = strchr(F.vid, ':'); if (c && sscanf(c, ":%d:%d", &se, &ep) == 2 && se > 0) { int k = 0; for (int i = 0; i < nl; i++) if (!pack_like(l[i], se, ep)) l[k++] = l[i];
       if (k) { if (k < nl) fprintf(stderr, "[best] %d season packs left out\n", nl - k); nl = k; } } } /* an episode: never its whole season when the episode alone is there */
-  BestRate r; double mb = best_net_mbps(); if (F.ceil > 0 && (mb <= 0 || mb > F.ceil)) mb = F.ceil; TvCaps lc; const TvCaps *cp = NULL; if (limRes > 0 || limHdr >= 0) { const TvCaps *bc = best_caps(); lc = bc ? *bc : FALLBACK; if (limRes > 0 && (!lc.maxRes || limRes < lc.maxRes)) lc.maxRes = limRes; if (limHdr >= 0) lc.hdr = limHdr && lc.hdr; cp = &lc; } /* a download's own limits */
+  BestRate r; double mb = best_net_mbps();
+#ifdef SB_PHONE
+  if (!fDl && !getenv("SB_BEST_PEAK_SPEED")) {
+    double steady = atof(store_get("netSteadyMbps", "0"));
+    if (steady > 0 && (mb <= 0 || steady < mb)) mb = steady;
+  }
+#endif
+  if (F.ceil > 0 && (mb <= 0 || mb > F.ceil)) mb = F.ceil; TvCaps lc; const TvCaps *cp = NULL; if (limRes > 0 || limHdr >= 0) { const TvCaps *bc = best_caps(); lc = bc ? *bc : FALLBACK; if (limRes > 0 && (!lc.maxRes || limRes < lc.maxRes)) lc.maxRes = limRes; if (limHdr >= 0) lc.hdr = limHdr && lc.hdr; cp = &lc; } /* a download's own limits */
   { char au[16]; best_audio_for(F.type, F.vid, au, sizeof au); best_set_langs(au, store_get("subsLang", "")); } /* (asked again as it decides: a title's own language, asked for as the choice began, is in by now) */
-  fprintf(stderr, "[best] choosing after %.1f s, %d addon(s) still answering\n", el, F.wait > 0 ? F.wait : 0);
   rateDl = fDl; const Stream *b = best_pick(l, nl, F.dur, cp, mb > 0 ? mb : -1, &r); rateDl = 0; free(l); /* (a ceiling: a download's size) */
+  if (early && (!b || b->p2p || r.nodec || r.mute || mb <= 0 || r.need * 1.6 > r.cap)) return;
+  fprintf(stderr, "[best] choosing after %.1f s, %d addon(s) still answering, budget %.1f Mbps for %d min\n", el, F.wait > 0 ? F.wait : 0, mb, F.dur);
   if (!b) { if (!F.done) return; /* every addon heard first (each times out at 45 s): a slow one may be the only one with streams */ F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
   if (F.status) F.status(r.sum, F.ud);
@@ -710,14 +760,51 @@ void best_audio_for(const char *type, const char *vid, char *out, size_t cap) { 
   if (!l) { const char *v = store_get("defaultAudioTrack", ""); if (!strcmp(store_get("enableDefaultAudioTrack", "false"), "true") && *v && strcmp(v, "orig")) l = v; }
   if (!l && id[0]) { const char *o = tmdb_orig_lang(id); if (o && *o) l = o; }
   if (l) subs_lang_canon(l, out, cap); }
+#ifdef SB_PHONE
+static int recent_episode_runtime(const char *type, const char *vid, int estimate) {
+  if (strcmp(type, "series") || getenv("SB_BEST_PEAK_SPEED")) return estimate;
+  const char *first = strchr(vid, ':');
+  const char *episode = first ? strchr(first + 1, ':') : NULL;
+  char id[SB_ID];
+  if (!episode || first - vid >= (int)sizeof id) return estimate;
+  snprintf(id, sizeof id, "%.*s", (int)(first - vid), vid);
+  const cJSON *state = js_obj(lib_get(id), "state");
+  const char *watched = js_str(state, "video_id", "");
+  if (strncmp(vid, watched, (size_t)(episode - vid + 1))) return estimate;
+  double min = js_num(state, "duration", 0) / 60000.0;
+  return min >= 10 && min < estimate ? (int)ceil(min) : estimate;
+}
+#endif
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
   static unsigned tokN; flow_end(); memset(&F, 0, sizeof F);
   { char au[16]; best_audio_for(type, vid, au, sizeof au); best_set_langs(au, store_get("subsLang", "")); } /* the audio language this title wants (as the player picks its track) and the subtitles' */
   F.tok = ++tokN; F.ceil = capNext; capNext = 0; fDl = dlNext; dlNext = 0; limRes = nextRes; limHdr = nextHdr; nextRes = 0; nextHdr = -1; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
   snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
+#ifdef SB_PHONE
+  if (!fDl) F.dur = recent_episode_runtime(F.type, F.vid, F.dur);
+#endif
   unsigned tok = F.tok; say();
 #ifdef SB_PHONE
-  { static double lastAt = -999; if (app_now() - lastAt > 60) { lastAt = app_now(); F.speedWait = 1; best_speed_cancel(); best_speed_run(on_speed, NULL); say(); } } /* measured now, while the addons answer (once a minute at most: a season's episodes share it) */
+  double age = (double)time(NULL) * 1000 - atof(store_get("netAt", "0"));
+  int fresh = !fDl && !getenv("SB_BEST_FULL_WAIT") && age >= 0 && age < 60000 &&
+              atof(store_get("netSteadyMbps", "0")) > 0;
+#ifdef __ANDROID__
+  int routeChanged = atoi(store_get("netMeasuredWifi", "-1")) != pplat_on_wifi();
+  fresh = fresh && !routeChanged;
+#endif
+  F.earlyAt = fresh ? 1.6 : 3.6;
+  static double lastAt = -999;
+  int refresh = app_now() - lastAt > 60;
+#ifdef __ANDROID__
+  refresh = refresh || routeChanged;
+#endif
+  if (!fresh && refresh) {
+    lastAt = app_now();
+    F.speedWait = 1;
+    best_speed_cancel();
+    best_speed_run(on_speed, NULL);
+    say();
+  }
 #endif
   best_caps_probe(on_caps, (void *)(uintptr_t)tok);
   return tok;
@@ -726,13 +813,16 @@ void best_choose_cancel(unsigned tok) { if (F.on && F.tok == tok) flow_end(); }
 
 void best_tick(void) {
   static unsigned frame; if (frame == app_frame() && frame) return; frame = app_frame(); /* safe to call from more than one place */
-  int cr = 0, csure = 0, ccfg = -1, sr = 0, sok = 0; TvCaps c; double mb = 0;
-  pthread_mutex_lock(&mailMu); if (mail.capsReady) { cr = 1; c = mail.caps; csure = mail.capsSure; ccfg = mail.dtsCfg; mail.capsReady = 0; } if (mail.speedReady) { sr = 1; sok = mail.speedOk; mb = mail.mbps; mail.speedReady = 0; } pthread_mutex_unlock(&mailMu);
+  int cr = 0, csure = 0, ccfg = -1, sr = 0, sok = 0; TvCaps c; double mb = 0, steady = 0;
+  pthread_mutex_lock(&mailMu); if (mail.capsReady) { cr = 1; c = mail.caps; csure = mail.capsSure; ccfg = mail.dtsCfg; mail.capsReady = 0; } if (mail.speedReady) { sr = 1; sok = mail.speedOk; mb = mail.mbps; steady = mail.steadyMbps; mail.speedReady = 0; } pthread_mutex_unlock(&mailMu);
   if (cr) caps_landed(&c, csure, ccfg);
-  if (sr) speed_landed(sok, mb);
+  if (sr) speed_landed(sok, mb, steady);
   if (F.on) { double el = app_now() - F.t0;
     if (!F.said3 && el >= 3) { F.said3 = 1; say(); }
     if (F.speedWait && !F.fin) { static double sAt; if (app_now() - sAt > 0.25) { sAt = app_now(); say(); } } /* the speed climbing as it is measured */
+#ifdef SB_PHONE
+    if (F.on && !F.earlyTick && el >= F.earlyAt) { F.earlyTick = 1; decide(0); }
+#endif
     if (F.on && !F.t12 && el >= 10.1) { F.t12 = 1; decide(0); }
     if (F.on && !F.t30 && el >= 30.1) { F.t30 = 1; decide(1); } }
 }

@@ -22,6 +22,9 @@ static float pxPerUnit = 1; static double insAt;
 #include "core/store.h"
 #include "core/json.h"
 #include "core/stremio.h"
+#ifdef __ANDROID__
+#include "core/mkvsubs.h"
+#endif
 #include "core/profiles.h"
 #include "ui/face.h"
 static int lastDw, lastDh; int phPlayerLayout; /* the player is up: its own sideways rows */
@@ -648,7 +651,55 @@ static void bar_draw_in(void) {
     timer_tick(&flyT, phDt); if (!flyT.on) { flyPulse = app_now(); pplat_haptic_k(HK_CLICK, 0.8f); } }
   if (qpOpen || qpA.v > 0.005f) qp_draw(qpDrawAt[0], qpDrawAt[1]); /* the faces held up over the profile button */
 }
+#ifdef __ANDROID__
+extern void video_cache_warm_resume(const char *url, long long index, long long size, long long cluster, long long fileSize);
+static void resume_cache_tick(void) {
+  static MkvSession *probe;
+  static char source[SB_URL_MAX];
+  static double at, position, asked;
+  double now = app_now();
+  if (SCR != SCR_HOME || player_open() || !app_splash_done) {
+    if (probe) { mkv_close(probe); probe = NULL; source[0] = 0; }
+    return;
+  }
+  if (probe) {
+    long long index, bytes, cluster, fileSize;
+    int result = mkv_resume_ranges(probe, position, &index, &bytes, &cluster, &fileSize);
+    if (result == 0 && now - asked < 15) return;
+    if (result > 0) video_cache_warm_resume(source, index, bytes, cluster, fileSize);
+    mkv_close(probe);
+    probe = NULL;
+  }
+  if (now - at < 3) return;
+  at = now;
+  ItemList list = {0};
+  lib_cw_items(&list);
+  for (int i = 0; i < list.n && i < 4; i++) {
+    Item *item = &list.items[i];
+    CwInfo info;
+    if (!lib_cw_info(item, &info) || lib_trakt_resume(item->id, info.vid) > 0) continue;
+    double saved = js_num(js_obj(lib_get(item->id), "state"), "timeOffset", 0) / 1000.0;
+    if (saved < 5) continue;
+    Stream stream;
+    if (!sb_resume_stream(item->id, info.vid, &stream) || strncmp(stream.url, "https://", 8) ||
+        stream.hdrs[0] || stream.rhdrs[0]) continue;
+    size_t path = strcspn(stream.url, "?#");
+    if (path < 4 || strncasecmp(stream.url + path - 4, ".mkv", 4)) continue;
+    if (strcmp(source, stream.url) || fabs(position - saved) > 15 || now - asked > 330) {
+      snprintf(source, sizeof source, "%s", stream.url);
+      position = saved;
+      asked = now;
+      probe = mkv_open_keys(source);
+    }
+    break;
+  }
+  itemlist_clear(&list);
+}
+#endif
 void phone_tick(float dt) { phDt = dt; frameNo++; ph_native_field_frame();
+#ifdef __ANDROID__
+  resume_cache_tick();
+#endif
   { extern int player_from_preview(void); extern int player_to_preview(int anim); int pplat_held(void); static int seenSide, wasFrom; static double upAt; int from = player_from_preview();
     if (from != wasFrom) { wasFrom = from; seenSide = 0; upAt = 0; }
     if (from && frameNo % 6 == 0) { int h = pplat_held(); if (h == 0) { seenSide = 1; upAt = 0; } else if (h == 1 && seenSide) { if (!upAt) upAt = app_now(); else if (app_now() - upAt > 0.35) { upAt = 0; player_to_preview(1); } } else upAt = 0; } } /* a channel from the page's preview, the phone turned upright again: back into the preview */

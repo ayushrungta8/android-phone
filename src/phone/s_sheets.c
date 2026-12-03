@@ -185,7 +185,7 @@ static void menu_play_(const Item *it, int pick);
 static void menu_play(const Item *it) { menu_play_(it, 0); }
 static void menu_streams(const Item *it) { menu_play_(it, 1); }
 static void menu_play_(const Item *it, int pick) {
-  if (it->cw && !pick) { Stream st; if (sb_resume_stream(it->id, it->videoId, &st)) { app_play(&st, it->type, it->id, it->videoId, 0); return; } }
+  if (it->cw && !pick) { Stream st; if (sb_resume_stream(it->id, it->videoId, &st)) { player_play_remembered(&st, it->type, it->id, it->videoId); return; } }
   char vid[SB_VID] = "", ep[300] = ""; CwInfo ci;
   if (it->videoId[0]) snprintf(vid, sizeof vid, "%s", it->videoId); else if (lib_cw_info(it, &ci) && ci.vid[0]) snprintf(vid, sizeof vid, "%s", ci.vid);
   else if (!strcmp(it->type, "series")) { const cJSON *m = sb_meta_cached(it->type, it->id), *v; int bs = 1 << 30, be = 1 << 30; cJSON_ArrayForEach(v, js_arr(m, "videos")) { int sn = (int)js_num(v, "season", 0), en = (int)js_num(v, "episode", 0); if (sn > 0 && (sn < bs || (sn == bs && en < be))) { bs = sn; be = en; snprintf(vid, sizeof vid, "%s", js_str(v, "id", "")); snprintf(ep, sizeof ep, "S%d E%d  %s", sn, en, js_str(v, "name", js_str(v, "title", ""))); } }

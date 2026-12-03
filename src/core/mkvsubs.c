@@ -117,6 +117,7 @@ typedef struct {
   MkvChapter ch[64]; int nch; int haveChapters;
   Point *pts; int npts; ClusterT *cls; int ncls;
   Point *vk; int nvk; /* the video track's keyframes from the Cues (time, its Cluster, the block in it), in time order */
+  long long cuesBytes;
 } Info;
 
 /* ---- lines ---- */
@@ -317,6 +318,38 @@ static int each_cues(void *c_, unsigned id, long d, long long sz, long at) { Cue
   return 0; }
 static int cmp_pt(const void *a, const void *b) { const Point *x = a, *y = b; if (x->t != y->t) return x->t < y->t ? -1 : 1; if (x->cl != y->cl) return x->cl < y->cl ? -1 : 1; return x->rel < y->rel ? -1 : x->rel > y->rel; }
 static int cmp_cl(const void *a, const void *b) { const ClusterT *x = a, *y = b; return x->cl < y->cl ? -1 : x->cl > y->cl; }
+
+long long mkv_cached_video_cluster(const unsigned char *head, long headLen, const unsigned char *cues, long cuesLen, double seconds) {
+  unsigned id;
+  long long size;
+  int il = read_id(cues, cuesLen, 0, &id);
+  int sl = il ? read_size(cues, cuesLen, il, &size) : 0;
+  if (!sl || id != ID_CUES || size <= 0 || size > cuesLen - il - sl) return -1;
+  Info info = {0};
+  if (!parse_head(&info, head, headLen)) return -1;
+  unsigned char want[256] = {0};
+  CueCtx q = {0};
+  q.c.b = cues; q.c.n = cuesLen; q.c.info = &info; q.want = want;
+  for (int k = 0; k < info.ntr; k++) {
+    Track *track = &info.tr[k];
+    if (!q.vtrk && track->type == 1 && track->num > 0 && track->num < 256) q.vtrk = track->num;
+    free(track->priv); free(track->compSet);
+  }
+  if (!q.vtrk) return -1;
+  each(cues, cuesLen, il + sl, il + sl + (long)size, each_cues, &q);
+  long long offset = -1;
+  double latest = -1;
+  for (int i = 0; i < q.nvk; i++) {
+    Point *key = &q.vk[i];
+    if (key->t >= latest && key->t <= seconds && key->cl >= info.segStart &&
+        (info.segEnd < 0 || key->cl < info.segEnd)) {
+      offset = key->cl;
+      latest = key->t;
+    }
+  }
+  free(q.pts); free(q.cls); free(q.vk);
+  return offset;
+}
 /* NR_OK with info->pts filled (may be 0 points), 1 = no usable index, or a net error */
 /* where the index is, when the head didn't say: a second SeekHead (near the end), else the file's last 4 MB searched for
    it; and an index said to be past the server's size read anyway (some servers report a size cut short) */
@@ -346,6 +379,7 @@ static int load_cues(MkvSession *s) {
   CueCtx q; memset(&q, 0, sizeof q); q.c.b = b; q.c.n = n; q.c.info = i; q.want = want;
   for (int k = 0; k < i->ntr && !q.vtrk; k++) if (i->tr[k].type == 1 && i->tr[k].num > 0 && i->tr[k].num < 256) q.vtrk = i->tr[k].num; /* (the first video track) */
   each(b, n, d, d + (long)sz, each_cues, &q); free(b);
+  i->cuesBytes = d + sz;
   qsort(q.pts, q.npts, sizeof *q.pts, cmp_pt); qsort(q.cls, q.ncls, sizeof *q.cls, cmp_cl);
   /* one entry per Cluster (the first time seen wins, as the points come in time order per Cluster) */
   int w = 0; for (int k = 0; k < q.ncls; k++) if (!w || q.cls[w - 1].cl != q.cls[k].cl) q.cls[w++] = q.cls[k]; q.ncls = w;
@@ -1154,6 +1188,29 @@ int mkv_key_before(MkvSession *s, double t, double tol, double *out) {
   if (n) { int lo = 0, hi = n; while (lo < hi) { int m = (lo + hi) / 2; if (v[m].t <= t + 1e-6) lo = m + 1; else hi = m; } /* lo: the first after t */
     if (lo > 0 && t - v[lo - 1].t <= tol) { *out = v[lo - 1].t; r = 1; } }
   unlock(s); return r;
+}
+int mkv_resume_ranges(MkvSession *s, double t, long long *index, long long *indexLen, long long *cluster, long long *fileSize) {
+  if (!s) return -1;
+  lock(s);
+  if (s->state == MKV_STARTING) { unlock(s); return 0; }
+  const Info *i = &s->info;
+  int lo = 0, hi = i->nvk;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (i->vk[mid].t <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  int found = !s->mp4 && lo > 0 && i->cuesBytes > 0 && i->cuesPos >= 0 &&
+              i->cuesPos <= i->size - i->cuesBytes &&
+              i->vk[lo - 1].cl > 0 && i->vk[lo - 1].cl < i->size;
+  if (found) {
+    *index = i->cuesPos;
+    *indexLen = i->cuesBytes;
+    *cluster = i->vk[lo - 1].cl;
+    *fileSize = i->size;
+  }
+  unlock(s);
+  return found ? 1 : -1;
 }
 /* seek previews: the first video track's codec and CodecPrivate (a copy, freed by the caller): 1 when its frames can be
    handed on as stored (no compression, or header stripping put back here), 0 not (zlib, encryption), -1 no video / not read yet */

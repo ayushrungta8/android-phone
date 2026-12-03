@@ -34,6 +34,9 @@ void best_caps_probe(void (*cb)(const TvCaps *c, void *ud), void *ud);
 void best_ctx(void);
 void best_tv_configs(char *snd, size_t sc, char *pic, size_t pc); /* the TV's model configs on sound and on picture, as it lists them ("?" none to say) */                    /* "[ctx] tv": the TV's abilities and lessons, for the reports (on a change) */
 double best_net_mbps(void);            /* the last measured speed, 0 = never measured */
+#ifdef __ANDROID__
+double best_recent_android_mbps(void);
+#endif
 int  best_speed_busy(void);
 double best_speed_live(void);          /* the running test's speed so far in Mbps (0 before it has one) */
 double best_speed_since(void);         /* seconds since the running test began (-1 when none runs) */
@@ -55,6 +58,7 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
 int  best_dur(const cJSON *meta, const char *type);
 /* the text a stream is read from (name or addon, title, file name), as the player reads it */
 void best_stream_info(const Stream *s, char *out, size_t cap);
+double best_stream_bytes(const Stream *s);
 /* the tags read from that text, as the player's info chips read them ("4K", "DV · HDR10", "EAC3 Atmos 5.1") */
 const char *best_res_of(const char *label);
 void best_hdr_of(const char *label, char *out, size_t cap);

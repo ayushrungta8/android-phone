@@ -1,0 +1,212 @@
+diff --git a/modules/access/http/file.c b/modules/access/http/file.c
+index 17ff23f..f8debf0 100644
+--- a/modules/access/http/file.c
++++ b/modules/access/http/file.c
+@@ -203,6 +203,11 @@ bool vlc_http_file_can_seek(struct vlc_http_resource *res)
+
+ int vlc_http_file_seek(struct vlc_http_resource *res, uintmax_t offset)
+ {
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    const struct vlc_http_file *old = (const struct vlc_http_file *)res;
++    VLC_HTTP_TRACE("seek old=%" PRIuMAX " new=%" PRIuMAX " upstream=1",
++                   old->offset, offset);
++#endif
+     struct vlc_http_msg *resp = vlc_http_res_open(res, &offset);
+     if (resp == NULL)
+         return -1;
+@@ -224,6 +229,10 @@ int vlc_http_file_seek(struct vlc_http_resource *res, uintmax_t offset)
+         vlc_http_msg_destroy(res->response);
+     }
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    vlc_http_trace_finish(res, "seek");
++    res->trace_active = res->trace_opened;
++#endif
+     res->response = resp;
+     file->offset = offset;
+     return 0;
+diff --git a/modules/access/http/resource.c b/modules/access/http/resource.c
+index 9a28bb5..166742f 100644
+--- a/modules/access/http/resource.c
++++ b/modules/access/http/resource.c
+@@ -36,6 +36,26 @@
+ #include "connmgr.h"
+ #include "resource.h"
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++# include <stdatomic.h>
++# include <vlc_block.h>
++
++static atomic_uint trace_ids = ATOMIC_VAR_INIT(0);
++
++void vlc_http_trace_finish(struct vlc_http_resource *res, const char *reason)
++{
++    struct vlc_http_trace *trace = &res->trace_active;
++    if (trace->id == 0)
++        return;
++
++    VLC_HTTP_TRACE("summary id=%u offset=%" PRIuMAX " ranged=%d bytes=%" PRIuMAX
++                   " duration_ms=%" PRId64 " reason=%s", trace->id,
++                   trace->offset, trace->ranged, trace->bytes,
++                   MS_FROM_VLC_TICK(mdate() - trace->started), reason);
++    trace->id = 0;
++}
++#endif
++
+ static struct vlc_http_msg *
+ vlc_http_res_req(const struct vlc_http_resource *res, void *opaque)
+ {
+@@ -90,11 +110,42 @@ retry:
+     if (unlikely(req == NULL))
+         return NULL;
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    struct vlc_http_trace trace = {
++        .id = atomic_fetch_add_explicit(&trace_ids, 1, memory_order_relaxed) + 1,
++    };
++    const char *range = vlc_http_msg_get_header(req, "Range");
++    trace.ranged = range != NULL
++                && sscanf(range, "bytes=%" SCNuMAX "-", &trace.offset) == 1;
++    VLC_HTTP_TRACE("request id=%u ranged=%d offset=%" PRIuMAX,
++                   trace.id, trace.ranged, trace.offset);
++    trace.started = mdate();
++#endif
++
+     struct vlc_http_msg *resp = vlc_http_mgr_request(res->manager, res->secure,
+                                                     res->host, res->port, req);
+     vlc_http_msg_destroy(req);
+
+     resp = vlc_http_msg_get_final(resp);
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    int64_t headers_ms = MS_FROM_VLC_TICK(mdate() - trace.started);
++    int trace_status = resp != NULL ? vlc_http_msg_get_status(resp) : -1;
++    VLC_HTTP_TRACE("response id=%u status=%d redirect=%d headers_ms=%" PRId64,
++                   trace.id, trace_status, trace_status / 100 == 3, headers_ms);
++    const char *content_range = resp != NULL
++                              ? vlc_http_msg_get_header(resp, "Content-Range")
++                              : NULL;
++    uintmax_t first, last, total;
++    if (content_range != NULL)
++    {
++        if (sscanf(content_range, "bytes %" SCNuMAX "-%" SCNuMAX "/%" SCNuMAX,
++                   &first, &last, &total) == 3)
++            VLC_HTTP_TRACE("content_range id=%u first=%" PRIuMAX " last=%" PRIuMAX
++                           " total=%" PRIuMAX, trace.id, first, last, total);
++        else if (sscanf(content_range, "bytes */%" SCNuMAX, &total) == 1)
++            VLC_HTTP_TRACE("content_range id=%u total=%" PRIuMAX, trace.id, total);
++    }
++#endif
+     if (resp == NULL)
+         return NULL;
+
+@@ -122,6 +173,9 @@ retry:
+     if (res->cbs->response_validate(res, resp, opaque))
+         goto fail;
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    res->trace_opened = trace;
++#endif
+     return resp;
+ fail:
+     vlc_http_msg_destroy(resp);
+@@ -141,12 +195,18 @@ int vlc_http_res_get_status(struct vlc_http_resource *res)
+             res->failure = true;
+             return -1;
+         }
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++        res->trace_active = res->trace_opened;
++#endif
+     }
+     return vlc_http_msg_get_status(res->response);
+ }
+
+ static void vlc_http_res_deinit(struct vlc_http_resource *res)
+ {
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    vlc_http_trace_finish(res, "destroy");
++#endif
+     free(res->referrer);
+     free(res->agent);
+     free(res->password);
+@@ -205,6 +265,9 @@ int vlc_http_res_init(struct vlc_http_resource *restrict res,
+
+     res->cbs = cbs;
+     res->response = NULL;
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    res->trace_active.id = 0;
++#endif
+     res->secure = secure;
+     res->negotiate = true;
+     res->failure = false;
+@@ -325,7 +388,16 @@ struct block_t *vlc_http_res_read(struct vlc_http_resource *res)
+     if (status < 200 || status >= 300)
+         return NULL; /* do not "read" redirect or error message */
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    block_t *block = vlc_http_msg_read(res->response);
++    if (block == NULL || block == vlc_http_error)
++        vlc_http_trace_finish(res, block == NULL ? "eof" : "error");
++    else if (res->trace_active.id != 0)
++        res->trace_active.bytes += block->i_buffer;
++    return block;
++#else
+     return vlc_http_msg_read(res->response);
++#endif
+ }
+
+ int vlc_http_res_set_login(struct vlc_http_resource *res,
+@@ -355,6 +427,9 @@ int vlc_http_res_set_login(struct vlc_http_resource *res,
+
+     if (res->response != NULL && vlc_http_msg_get_status(res->response) == 401)
+     {
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++        vlc_http_trace_finish(res, "auth_retry");
++#endif
+         vlc_http_msg_destroy(res->response);
+         res->response = NULL;
+     }
+diff --git a/modules/access/http/resource.h b/modules/access/http/resource.h
+index 22b5aba..3398621 100644
+--- a/modules/access/http/resource.h
++++ b/modules/access/http/resource.h
+@@ -28,6 +28,23 @@
+  * @{
+  */
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++# include <android/log.h>
++# include <inttypes.h>
++
++# define VLC_HTTP_TRACE(...) \
++    __android_log_print(ANDROID_LOG_DEBUG, "VlcHttpTrace", __VA_ARGS__)
++
++struct vlc_http_trace
++{
++    unsigned id;
++    mtime_t started;
++    uintmax_t offset;
++    uintmax_t bytes;
++    bool ranged;
++};
++#endif
++
+ struct vlc_http_msg;
+ struct vlc_http_mgr;
+ struct vlc_http_resource;
+@@ -56,8 +73,16 @@ struct vlc_http_resource
+     char *password;
+     char *agent;
+     char *referrer;
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++    struct vlc_http_trace trace_active;
++    struct vlc_http_trace trace_opened;
++#endif
+ };
+
++#if defined(DEBUG_HTTP_TRACE) && defined(__ANDROID__)
++void vlc_http_trace_finish(struct vlc_http_resource *, const char *reason);
++#endif
++
+ int vlc_http_res_init(struct vlc_http_resource *,
+                       const struct vlc_http_resource_cbs *cbs,
+                       struct vlc_http_mgr *mgr,

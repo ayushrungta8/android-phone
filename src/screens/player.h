@@ -17,6 +17,7 @@ void player_close(void);
 int  player_waiting(void);
 /* "Play the best stream automatically": the title art and the wait line at once, Back cancels, the pick plays */
 void player_choose_best(const char *type, const char *id, const char *vid);
+void player_play_remembered(const Stream *stream, const char *type, const char *id, const char *vid);
 void player_cast_best(const char *type, const char *id, const char *vid, double pos); /* a phone's playbest: the same choice, then from pos (0: from the start) */
 int  player_open(void);
 int  player_nerd_lines(char (*out)[120], int max); /* Stats for nerds: what plays and how */

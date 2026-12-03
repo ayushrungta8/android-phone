@@ -19,6 +19,7 @@
 #include "platform/plat.h"
 #include "platform/mem.h"
 #include "core/keys.h"
+#include "core/mkvsubs.h"
 #include "core/video.h"
 #include "core/applog.h"
 #include <SDL2/SDL_timer.h>
@@ -147,13 +148,65 @@ int pplat_progress(char *key, int cap, double *pos, double *dur, int *state) {
    TV player's own controls draw over it. Its state is read once a frame (video_pump). ---- */
 static jmethodID vm(const char *name, const char *sig) { return sm(env(), name, sig); }
 
-static struct { long long st, pos, dur, buf, w, h, live; int stuck; } V; static char vErr[96]; static int surfW = 1, surfH = 1, vHasMedia; static double seekTo = -1; static Uint32 seekAt;
+static struct { long long st, pos, dur, buf, w, h, live; int stuck, displayed; } V; static char vErr[96]; static int surfW = 1, surfH = 1, vHasMedia; static double seekTo = -1; static Uint32 seekAt;
 static void vcall(const char *name) { JNIEnv *e = env(); jmethodID m = vm(name, "()V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m); }
 int video_init(const char *appId) { (void)appId; return 1; }
-void video_load(const char *url) { fprintf(stderr, "[video] load %.160s\n", url); JNIEnv *e = env(); jmethodID m = vm("vLoad", "(Ljava/lang/String;Ljava/lang/String;J)V"); if (!m) return;
+static char vCacheSource[4096];
+void video_cache_select(const char *url) { snprintf(vCacheSource, sizeof vCacheSource, "%s", url); }
+void video_cache_warm(const char *url) {
+  JNIEnv *e = env();
+  jmethodID m = vm("vCacheWarm", "(Ljava/lang/String;)V");
+  if (!m) return;
+  jstring source = js(e, url);
+  (*e)->CallStaticVoidMethod(e, cls(e), m, source);
+  (*e)->DeleteLocalRef(e, source);
+}
+void video_cache_warm_resume(const char *url, long long index, long long size, long long cluster, long long fileSize) {
+  JNIEnv *e = env();
+  jmethodID m = vm("vCacheWarmResume", "(Ljava/lang/String;JJJJ)V");
+  if (!m) return;
+  jstring source = js(e, url);
+  (*e)->CallStaticVoidMethod(e, cls(e), m, source, (jlong)index, (jlong)size, (jlong)cluster, (jlong)fileSize);
+  (*e)->DeleteLocalRef(e, source);
+}
+int video_cache_resume_ready(const char *url) {
+  JNIEnv *e = env();
+  jmethodID m = vm("vCacheResumeReady", "(Ljava/lang/String;)Z");
+  if (!m) return 0;
+  jstring source = js(e, url);
+  int ready = (*e)->CallStaticBooleanMethod(e, cls(e), m, source);
+  (*e)->DeleteLocalRef(e, source);
+  return ready;
+}
+JNIEXPORT jlong JNICALL Java_app_stremioorigin_phone_PlaybackCache_videoCluster(
+    JNIEnv *e, jclass cls, jbyteArray head, jbyteArray cues, jint cuesLength, jlong timeMs) {
+  (void)cls;
+  if (cuesLength <= 0 || cuesLength > (*e)->GetArrayLength(e, cues)) return -1;
+  jsize headLength = (*e)->GetArrayLength(e, head);
+  jbyte *h = (*e)->GetByteArrayElements(e, head, NULL);
+  if (!h) return -1;
+  jbyte *c = (*e)->GetByteArrayElements(e, cues, NULL);
+  jlong offset = c ? mkv_cached_video_cluster((const unsigned char *)h, headLength,
+      (const unsigned char *)c, cuesLength, timeMs / 1000.0) : -1;
+  if (c) (*e)->ReleaseByteArrayElements(e, cues, c, JNI_ABORT);
+  (*e)->ReleaseByteArrayElements(e, head, h, JNI_ABORT);
+  return offset;
+}
+int video_has_displayed(void) { return V.displayed; }
+int video_cache_ready(const char *url) {
+  JNIEnv *e = env();
+  jmethodID m = vm("vCacheReady", "(Ljava/lang/String;)Z");
+  if (!m) return 0;
+  jstring source = js(e, url);
+  int ready = (*e)->CallStaticBooleanMethod(e, cls(e), m, source);
+  (*e)->DeleteLocalRef(e, source);
+  return ready;
+}
+void video_load_resume(const char *url, double seconds) { JNIEnv *e = env(); jmethodID m = vm("vLoad", "(Ljava/lang/String;Ljava/lang/String;JZ)V"); if (!m) return;
   const char *h = ""; /* a stream's own headers go through the app's local proxy (core/hproxy.c), as on the TV */
-  jstring a = js(e, url), b = js(e, h); (*e)->CallStaticVoidMethod(e, cls(e), m, a, b, (jlong)0); (*e)->DeleteLocalRef(e, a); (*e)->DeleteLocalRef(e, b);
+  jstring a = js(e, url), b = js(e, h); (*e)->CallStaticVoidMethod(e, cls(e), m, a, b, (jlong)llround(seconds * 1000), (jboolean)(vCacheSource[0] && !strcmp(url, vCacheSource))); vCacheSource[0] = 0; (*e)->DeleteLocalRef(e, a); (*e)->DeleteLocalRef(e, b);
   memset(&V, 0, sizeof V); V.st = 1; vErr[0] = 0; vHasMedia = 1; seekTo = -1; }
+void video_load(const char *url) { video_load_resume(url, 0); }
 void video_load_timed(const char *base, double durSec) { video_load(base); (void)durSec; }
 void video_set_live(int on) { JNIEnv *e = env(); jmethodID m = vm("vSetLive", "(Z)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jboolean)(on != 0)); } /* a live broadcast: a stall reopens it at the live edge */
 void video_live_rejoin(void) { vcall("vLiveRejoin"); } /* a live broadcast after a pause: where it is now */
@@ -161,7 +214,12 @@ void plat_pointer_visible(int on) { (void)on; } /* (a TV's pointer: none on a ph
 void video_unload(void) { vcall("vUnload"); memset(&V, 0, sizeof V); vHasMedia = 0; }
 void video_play(void) { vcall("vPlay"); }
 void video_pause(void) { vcall("vPause"); }
-void video_seek(double sec) { JNIEnv *e = env(); jmethodID m = vm("vSeek", "(J)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jlong)(sec * 1000)); seekTo = sec; seekAt = SDL_GetTicks(); V.pos = (long long)(sec * 1000); }
+void video_seek(double sec) {
+  long long ms = llround(sec * 1000.0);
+  JNIEnv *e = env(); jmethodID m = vm("vSeek", "(J)V");
+  if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jlong)ms);
+  seekTo = sec; seekAt = SDL_GetTicks(); V.pos = ms;
+}
 double video_time(void) { return V.pos / 1000.0; }
 double video_duration(void) { return V.dur / 1000.0; }
 double video_buffered_end(void) { return V.buf / 1000.0; }
@@ -221,8 +279,8 @@ static int vPic; int video_has_picture(void) { return vPic; } /* (a video output
 int video_partial_plane(void) { return 1; }
 void video_pump(void) {
   JNIEnv *e = env(); static jmethodID m; if (!m) m = vm("vPoll", "()[J"); if (!m || !vHasMedia) return;
-  jlongArray a = (*e)->CallStaticObjectMethod(e, cls(e), m); if (!a) return; jlong v[9] = { 0 }; jsize an = (*e)->GetArrayLength(e, a); (*e)->GetLongArrayRegion(e, a, 0, an < 9 ? an : 9, v); (*e)->DeleteLocalRef(e, a);
-  V.st = v[0]; V.dur = v[2]; V.w = v[4]; V.h = v[5]; V.live = v[6]; vPic = (int)v[8];
+  jlongArray a = (*e)->CallStaticObjectMethod(e, cls(e), m); if (!a) return; jlong v[10] = { 0 }; jsize an = (*e)->GetArrayLength(e, a); (*e)->GetLongArrayRegion(e, a, 0, an < 10 ? an : 10, v); (*e)->DeleteLocalRef(e, a);
+  V.st = v[0]; V.dur = v[2]; V.w = v[4]; V.h = v[5]; V.live = v[6]; vPic = (int)v[8]; V.displayed = (int)v[9];
   /* the clock: libVLC tells the time a few times a second, a little unevenly; the player sees a smooth clock that follows
      it and never steps back while playing (a seek sets it). A real wait: libVLC's own time not moving for 0.9 s. */
   static long long raw = -1; static Uint32 rawAt, lastTick; static double clk; Uint32 nowT = SDL_GetTicks(); double fdt = lastTick ? (nowT - lastTick) / 1000.0 : 0; lastTick = nowT;
